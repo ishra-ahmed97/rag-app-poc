@@ -1,0 +1,12 @@
+streamlit
+streamlit-extras
+pandas
+pdfplumber
+pillow
+python-dotenv
+docling
+docling-core[chunking]
+lancedb
+sentence-transformers
+langchain-core
+langchain-openai
