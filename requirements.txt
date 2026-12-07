@@ -10,3 +10,5 @@ lancedb
 sentence-transformers
 langchain-core
 langchain-openai
+langchain-mcp-adapters
+langgraph
