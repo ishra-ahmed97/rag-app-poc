@@ -4,18 +4,24 @@ Vector store management for document storage and retrieval.
 
 import base64
 import io
+import os
 from pathlib import Path
 
 import lancedb
 from docling.chunking import HybridChunker
+from dotenv import load_dotenv
 from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_ollama import ChatOllama, OllamaEmbeddings
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from sentence_transformers import CrossEncoder
 from structure_visualizer import DocumentStructureVisualizer
 
-EMBEDDING_MODEL = "nomic-embed-text"
-EMBEDDING_DIMENSION = 768
+load_dotenv()
+
+api_key = os.getenv("OPENAI_API_KEY")
+
+EMBEDDING_MODEL = "text-embedding-3-small"
+EMBEDDING_DIMENSION = 1536
 db = lancedb.connect("data/lancedb")
 
 # top of file, after db = lancedb.connect(...)
@@ -34,7 +40,7 @@ class VectorStoreManager:
 
     def __init__(self):
         """Initialize the vector store manager."""
-        self.embeddings = OllamaEmbeddings(model="nomic-embed-text")
+        self.embeddings = OpenAIEmbeddings(model=EMBEDDING_MODEL)
         self.processed_chunks = []
         self.reranker = get_reranker()
 
@@ -60,9 +66,6 @@ class VectorStoreManager:
         for item in documents:
             metadata = {
                 "filename": item["filename"],
-                "title": item["heading"],
-                "content_type": "table",
-                "caption": item["caption"],
             }
             self.processed_chunks.extend(chunk_tables(item["doc"], metadata, pdf_bytes))
             self.processed_chunks.extend(chunk_text(item["doc"]))
@@ -105,8 +108,8 @@ class VectorStoreManager:
 
 
 # Initialize the Ollama Llama model
-llm = ChatOllama(model="qwen2.5:7b", temperature=0)
-vision_llm = ChatOllama(model="qwen2.5vl:7b")
+llm = ChatOpenAI(model="gpt-6-luna", reasoning={"effort": "low"})
+vision_llm = ChatOpenAI(model="gpt-6-luna", reasoning={"effort": "low"})
 
 
 def chunk_tables(doc, metadata, pdf_bytes):
@@ -138,6 +141,9 @@ def chunk_tables(doc, metadata, pdf_bytes):
                     "metadata": {
                         **metadata,
                         "page_numbers": item["pages"],
+                        "title": item["heading"],
+                        "content_type": "table",
+                        "caption": item["caption"],
                     },
                 }
             )

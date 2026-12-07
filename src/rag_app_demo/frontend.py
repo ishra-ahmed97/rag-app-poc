@@ -26,6 +26,23 @@ def get_vs_manager():
     return VectorStoreManager()
 
 
+@st.cache_resource
+def get_processor():
+    return DocumentProcessor()
+
+
+def extract_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            b.get("text", "")
+            for b in content
+            if isinstance(b, dict) and b.get("type") == "text"
+        )
+    return ""
+
+
 def initialize_session_state():
     """Initialize all session state variables."""
     if "uploaded_files" not in st.session_state:
@@ -53,7 +70,7 @@ def process_and_index(uploaded_files, process_images: bool = False):
     try:
         # Step 1: Process documents with Docling
         with st.spinner("📄 Processing document with Docling..."):
-            processor = DocumentProcessor()
+            processor = get_processor()
             documents, docling_docs, pdf_bytes = processor.process_uploaded_files(
                 uploaded_files
             )
@@ -82,9 +99,7 @@ def process_and_index(uploaded_files, process_images: bool = False):
 
         # Step 3: Create agent
         with st.spinner("🤖 Creating agent..."):
-            print("vector", vectorstore)
             search_tool = create_search_tool(vectorstore)
-            print("search_tool", search_tool)
             agent = create_documentation_agent([search_tool])
             st.session_state.agent = agent
 
@@ -402,14 +417,14 @@ def render_chat():
                             and tool_call_detected
                             and hasattr(msg, "content")
                         ):
-                            content = msg.content
+                            content = extract_text(msg.content)
 
                             # Only yield non-empty content tokens
                             if content:
                                 # Update status on first content token
                                 if first_content_token:
                                     status_placeholder.markdown(
-                                        "💬 **Generating answer...**"
+                                        "💬 Generating answer..."
                                     )
                                     first_content_token = False
                                     final_answer_started = True

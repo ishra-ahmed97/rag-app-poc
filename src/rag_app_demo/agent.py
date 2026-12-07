@@ -3,14 +3,20 @@ LangGraph agent configuration and setup using Ollama.
 """
 
 import asyncio
+import os
 import uuid
 
+from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, tool
 from langchain_mcp_adapters.client import MultiServerMCPClient
-from langchain_ollama import ChatOllama
+from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.prebuilt import create_react_agent
+
+load_dotenv()
+
+api_key = os.getenv("OPENAI_API_KEY")
 
 client = MultiServerMCPClient(
     {
@@ -134,7 +140,7 @@ def create_documentation_agent(tools: list[BaseTool], model_name: str = "qwen2.5
     """
 
     # Initialize Ollama language model
-    llm = ChatOllama(model=model_name, temperature=0)
+    llm = ChatOpenAI(model="gpt-6-luna", reasoning={"effort": "low"})
 
     # Create conversation memory
     memory = MemorySaver()
