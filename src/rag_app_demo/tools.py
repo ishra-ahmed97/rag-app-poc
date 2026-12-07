@@ -7,6 +7,19 @@ from typing import Annotated
 from langchain_core.tools import tool
 
 
+def format_results(docs):
+    parts = []
+    for i, d in enumerate(docs, 1):
+        m = d.metadata or {}
+        pages = m.get("page_numbers") or ([m["page"]] if m.get("page") else [])
+        page_str = ", ".join(str(p) for p in pages) or "unknown"
+        parts.append(
+            f"[Source {i} | file: {m.get('filename', '?')} | pages: {page_str}]\n"
+            f"{d.page_content}"
+        )
+    return "\n\n---\n\n".join(parts)
+
+
 def create_search_tool(vectorstore):
     """
     Create a search tool that has access to the vector store.
@@ -20,23 +33,18 @@ def create_search_tool(vectorstore):
 
     @tool
     def search_documents(
-        query: Annotated[str, "The search query or question about the documents"],
+        query: Annotated[
+            str,
+            "Standalone, specific search query. Resolve pronouns and references "
+            "using the conversation; include key terms, names, and dates.",
+        ],
     ) -> str:
         """
         Search the uploaded documents for relevant information.
 
-        Use this tool when you need to find specific information from the uploaded documents
-        to answer user questions.
-
-        When the user asks to see, show, find, or retrieve an image, picture,
-        diagram, or figure:
-
-        - Search for relevant image chunks.
-        - Check the metadata field `content_type`.
-        - Retrieve chunks where `content_type` is `image`.
-        - Match the user's subject against the chunk's title, description,
-          and search keywords.
-        - Return the image using the `image_path` stored in metadata.
+        Use for any question about the document contents (dates, details, corrections).
+        For multi-part questions, call this once per sub-question.
+        If the results look irrelevant or incomplete, rephrase the query and search again.
         """
         try:
             # Perform similarity search
@@ -47,18 +55,7 @@ def create_search_tool(vectorstore):
             if not results:
                 return "No relevant information found in the documents for this query."
 
-            # Format the results
-            context_parts = []
-            for i, doc in enumerate(results, 1):
-                source = doc.metadata.get(
-                    "filename", doc.metadata.get("source", "Unknown source")
-                )
-                # file_type = doc.metadata.get("file_type", "")
-                content = doc.page_content.strip()
-
-                context_parts.append(f"[Source {i}: {source}]\nContent: {content}\n")
-
-            return "\n---\n".join(context_parts)
+            return format_results(results)
 
         except Exception as e:  # noqa: BLE001
             return f"Error searching documents: {e!s}"

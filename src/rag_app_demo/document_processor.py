@@ -46,6 +46,7 @@ class DocumentProcessor:
         """
         documents = []
         docling_docs = []
+        pdf_bytes = None
         temp_dir = tempfile.mkdtemp()
 
         try:
@@ -77,7 +78,16 @@ class DocumentProcessor:
 
                     # Store the Docling document for structure visualization
                     docling_docs.append(
-                        {"filename": uploaded_file.name, "doc": result.document}
+                        {
+                            "filename": uploaded_file.name,
+                            "doc": result.document,
+                        }
+                    )
+
+                    pdf_bytes = (
+                        uploaded_file.getvalue()
+                        if uploaded_file.name.lower().endswith(".pdf")
+                        else None
                     )
 
                     print(f"✅ Successfully processed {uploaded_file.name}")
@@ -96,4 +106,4 @@ class DocumentProcessor:
                 print(f"⚠️ Warning: Could not clean up temp directory: {e!s}")
 
         print(f"✅ Processed {len(documents)} documents successfully")
-        return documents, docling_docs
+        return documents, docling_docs, pdf_bytes

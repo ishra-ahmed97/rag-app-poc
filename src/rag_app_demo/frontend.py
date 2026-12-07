@@ -1,3 +1,5 @@
+import uuid
+
 import pandas as pd
 import streamlit as st
 from agent import create_documentation_agent
@@ -7,6 +9,7 @@ from langchain_core.messages import HumanMessage
 from streamlit_extras.bottom_container import bottom
 from structure_visualizer import DocumentStructureVisualizer
 from tools import create_search_tool
+from utils.timer import timed
 from vector_store import VectorStoreManager
 
 # Load environment variables
@@ -16,6 +19,11 @@ load_dotenv()
 st.set_page_config(
     page_title="Document Intelligence Assistant", page_icon="📄", layout="wide"
 )
+
+
+@st.cache_resource
+def get_vs_manager():
+    return VectorStoreManager()
 
 
 def initialize_session_state():
@@ -32,16 +40,25 @@ def initialize_session_state():
         st.session_state.processing_status = "not_started"
     if "docling_docs" not in st.session_state:
         st.session_state.docling_docs = []
+    if "pdf_bytes" not in st.session_state:
+        st.session_state.pdf_bytes = []
+    if "active_table" not in st.session_state:
+        st.session_state.active_table = None
+    if "thread_id" not in st.session_state:
+        st.session_state.thread_id = str(uuid.uuid4())
 
 
-def process_and_index(uploaded_files):
+def process_and_index(uploaded_files, process_images: bool = False):
     """Process uploaded documents and create vector store."""
     try:
         # Step 1: Process documents with Docling
         with st.spinner("📄 Processing document with Docling..."):
             processor = DocumentProcessor()
-            documents, docling_docs = processor.process_uploaded_files(uploaded_files)
+            documents, docling_docs, pdf_bytes = processor.process_uploaded_files(
+                uploaded_files
+            )
             st.session_state.docling_docs = docling_docs
+            st.session_state.pdf_bytes = pdf_bytes
 
         if not documents:
             st.error(
@@ -49,26 +66,53 @@ def process_and_index(uploaded_files):
             )
             return
 
-        # Step 2: Chunk and create vector store
-        with st.spinner("✂️ Chunking documents..."):
-            vs_manager = VectorStoreManager()
-            chunks = vs_manager.chunk_documents(docling_docs)
+        with timed("chunk -> vector store (total)"):
+            # Step 2: Chunk and create vector store
+            with st.spinner("✂️ Chunking documents..."):
+                vs_manager = get_vs_manager()
+                chunks, filename = vs_manager.chunk_documents(
+                    docling_docs,
+                    st.session_state.pdf_bytes,
+                    process_images,
+                )
 
-        with st.spinner("🔢 Creating vector store..."):
-            vectorstore = vs_manager.create_vectorstore(chunks)
-            st.session_state.vectorstore = vectorstore
+            with st.spinner("🔢 Creating vector store..."):
+                vectorstore = vs_manager.create_vectorstore(chunks, filename)
+                st.session_state.vectorstore = vectorstore
 
         # Step 3: Create agent
         with st.spinner("🤖 Creating agent..."):
+            print("vector", vectorstore)
             search_tool = create_search_tool(vectorstore)
+            print("search_tool", search_tool)
             agent = create_documentation_agent([search_tool])
             st.session_state.agent = agent
 
         st.session_state.processing_status = "completed"
+        st.session_state.active_table = filename
         st.success("✅ Documents indexed! You can now chat with them below.")
 
     except Exception as e:  # noqa: BLE001
         st.error(f"❌ Error: {e!s}")
+        st.session_state.processing_status = "error"
+
+
+def load_existing_table(table_name: str):
+    """Load an already-indexed table into the vector store and rebuild the agent."""
+    try:
+        with st.spinner(f"📂 Loading {table_name}..."):
+            vs_manager = get_vs_manager()
+            vectorstore = vs_manager.load_vectorstore(table_name)
+            st.session_state.vectorstore = vectorstore
+
+            search_tool = create_search_tool(vectorstore)
+            st.session_state.agent = create_documentation_agent([search_tool])
+
+        st.session_state.active_table = table_name
+        st.session_state.messages = []  # new document, fresh chat
+        st.session_state.processing_status = "completed"
+    except Exception as e:  # noqa: BLE001
+        st.error(f"❌ Error loading {table_name}: {e!s}")
         st.session_state.processing_status = "error"
 
 
@@ -91,9 +135,9 @@ def render_sidebar():
         # File uploader
         uploaded_files = st.file_uploader(
             "Upload Document",
-            type=["pdf", "docx", "pptx", "html"],
+            type=["pdf", "docx"],
             accept_multiple_files=False,
-            help="Upload PDF, Word (DOCX), PowerPoint (PPTX), or HTML files",
+            help="Upload PDF or Word (DOCX)",
         )
 
         # Show uploaded files count
@@ -106,10 +150,34 @@ def render_sidebar():
                 st.write(f"- {uploaded_files.name} ({uploaded_files.type})")
 
             # Process button
+            process_images = st.checkbox(
+                "🖼️ Process images",
+                value=False,
+                help="Also extract and process images when indexing (slower).",
+            )
+
+            # Process button
             if st.button("🚀 Process & Index", use_container_width=True):
                 st.session_state.uploaded_files = [uploaded_files]
-                process_and_index([uploaded_files])
+                process_and_index([uploaded_files], process_images=process_images)
 
+        # Indexed documents
+        st.divider()
+        st.subheader("📁 Indexed Documents")
+
+        tables = get_vs_manager().list_tables()
+        if not tables:
+            st.caption("No indexed documents yet.")
+        for name in tables:
+            is_active = name == st.session_state.active_table
+            if st.button(
+                f"{'✅ ' if is_active else '📄 '}{name}",
+                key=f"load_{name}",
+                type="primary" if is_active else "secondary",
+                use_container_width=True,
+            ):
+                load_existing_table(name)
+                st.rerun()
         # Status indicator
         st.divider()
         st.subheader("📊 Status")
@@ -120,30 +188,6 @@ def render_sidebar():
             st.success("✅ Ready to chat!")
         elif st.session_state.processing_status == "error":
             st.error("❌ Error occurred")
-
-        # Tips
-        with st.expander("💡 Tips"):
-            st.markdown(
-                """
-            **Supported formats:**
-            - PDF documents
-            - Word documents (.docx)
-            - PowerPoint presentations (.pptx)
-            - HTML files
-
-            **Best practices:**
-            - Upload related documents together
-            - Start with a few documents for testing
-            - Documents are processed with OCR for scanned content
-            - Tables and structure are preserved
-
-            **For production:**
-            - Add persistent vector storage
-            - Implement batch processing
-            - Use GPU acceleration for faster processing
-            - Add authentication and access controls
-            """
-            )
 
 
 def render_structure_viz():
@@ -174,7 +218,9 @@ def render_structure_viz():
         return
 
     # Create visualizer
-    visualizer = DocumentStructureVisualizer(selected_doc_data["doc"])
+    visualizer = DocumentStructureVisualizer(
+        selected_doc_data["doc"], st.session_state.pdf_bytes
+    )
 
     # Display structure in tabs
     tab1, tab2, tab3, tab4 = st.tabs(
@@ -217,12 +263,12 @@ def render_structure_viz():
 
     with tab3:
         st.subheader("Tables")
-        tables_info = visualizer.get_tables_info()
+        tables_info = visualizer.get_tables_info(st.session_state.pdf_bytes)
 
         if tables_info:
             for table_data in tables_info:
                 st.markdown(
-                    f"### Table {table_data['table_number']} (Page {table_data['page']})"
+                    f"### Table {table_data['table_number']} (Page {table_data['pages']})"
                 )
 
                 if table_data["caption"]:
@@ -293,7 +339,12 @@ def render_chat():
     # Display chat messages
     for message in st.session_state.messages:
         with st.chat_message(message["role"]):
-            st.markdown(message["content"])
+            if message["role"] == "assistant":
+                st.empty()  # matches status_placeholder
+                with st.empty().container():  # matches message_placeholder.container()
+                    st.markdown(message["content"])
+            else:
+                st.markdown(message["content"])
 
     # Chat input in bottom container (attempt to fix positioning in tabs)
     with bottom():
@@ -313,7 +364,7 @@ def render_chat():
 
             try:
                 # Create config with thread ID for conversation memory
-                config = {"configurable": {"thread_id": "document_chat"}}
+                config = {"configurable": {"thread_id": st.session_state.thread_id}}
 
                 # Generator function for real-time streaming
                 def generate_response():

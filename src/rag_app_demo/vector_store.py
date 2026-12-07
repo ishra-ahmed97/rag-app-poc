@@ -11,14 +11,22 @@ from docling.chunking import HybridChunker
 from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama, OllamaEmbeddings
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from sentence_transformers import CrossEncoder
 from structure_visualizer import DocumentStructureVisualizer
 
 EMBEDDING_MODEL = "nomic-embed-text"
 EMBEDDING_DIMENSION = 768
 db = lancedb.connect("data/lancedb")
-reranker = CrossEncoder("BAAI/bge-reranker-base")
+
+# top of file, after db = lancedb.connect(...)
+_reranker = None
+
+
+def get_reranker():
+    global _reranker
+    if _reranker is None:
+        _reranker = CrossEncoder("BAAI/bge-reranker-v2-m3", max_length=512)
+    return _reranker
 
 
 class VectorStoreManager:
@@ -27,14 +35,12 @@ class VectorStoreManager:
     def __init__(self):
         """Initialize the vector store manager."""
         self.embeddings = OllamaEmbeddings(model="nomic-embed-text")
-        self.text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=1000,
-            chunk_overlap=100,
-            length_function=len,
-        )
         self.processed_chunks = []
+        self.reranker = get_reranker()
 
-    def chunk_documents(self, documents: list[Document]) -> list[Document]:
+    def chunk_documents(
+        self, documents: list[Document], pdf_bytes, process_images: bool = False
+    ):
         """
         Split documents into smaller chunks for better retrieval.
 
@@ -46,21 +52,27 @@ class VectorStoreManager:
         """
         print(f"✂️ Chunking {len(documents)} documents...")
         self.processed_chunks = []
-        if "documents" in db.table_names():
-            db.drop_table("documents")
+        if documents[0]["filename"] in db.table_names():
+            db.drop_table(documents[0]["filename"])
             print("Documents table dropped.")
         else:
             print("Documents table does not exist.")
         for item in documents:
-            metadata = {"filename": item["filename"]}
-            self.processed_chunks.extend(chunk_tables(item["doc"], metadata))
+            metadata = {
+                "filename": item["filename"],
+                "title": item["heading"],
+                "content_type": "table",
+                "caption": item["caption"],
+            }
+            self.processed_chunks.extend(chunk_tables(item["doc"], metadata, pdf_bytes))
             self.processed_chunks.extend(chunk_text(item["doc"]))
-            # self.processed_chunks.extend(chunk_images(item["doc"], metadata))
+            if process_images:
+                self.processed_chunks.extend(chunk_images(item["doc"], metadata))
 
         print(f"✅ Created {len(self.processed_chunks)} chunks")
-        return self.processed_chunks
+        return self.processed_chunks, documents[0]["filename"]
 
-    def create_vectorstore(self, chunks: list[dict]):
+    def create_vectorstore(self, chunks: list[dict], filename: str):
         print(f"🔢 Creating vector store with {len(chunks)} chunks...")
 
         texts = [c["text"] for c in chunks]
@@ -75,15 +87,21 @@ class VectorStoreManager:
             for c, vec in zip(chunks, vectors)
         ]
 
-        if "documents" in db.table_names():
-            table = db.open_table("documents")
+        if filename in db.table_names():
+            table = db.open_table(filename)
             table.add(rows)  # append
         else:
-            table = db.create_table("documents", data=rows)
+            table = db.create_table(filename, data=rows)
 
-        # print("Tables:", db.table_names())
-        # print("Rows:", table.count_rows())
-        return LanceStore(table, self.embeddings)
+        return LanceStore(table, self.embeddings, self.reranker)
+
+    def list_tables(self) -> list[str]:
+        """Return the names of all indexed documents (one table per file)."""
+        return sorted(db.table_names())
+
+    def load_vectorstore(self, table_name: str):
+        """Open an existing table without re-processing the file."""
+        return LanceStore(db.open_table(table_name), self.embeddings, self.reranker)
 
 
 # Initialize the Ollama Llama model
@@ -91,24 +109,41 @@ llm = ChatOllama(model="qwen2.5:7b", temperature=0)
 vision_llm = ChatOllama(model="qwen2.5vl:7b")
 
 
-def chunk_tables(doc, metadata):
+def chunk_tables(doc, metadata, pdf_bytes):
     visualizer = DocumentStructureVisualizer(doc)
-    full = visualizer.get_tables_info()
+    tables = visualizer.get_tables_info(pdf_bytes)
 
     chunks = []
 
-    for index, item in enumerate(full, start=1):
+    for index, item in enumerate(tables, start=1):
         print("table_index", index)
 
-        description = get_table_description2(item)
+        # description = get_table_description(item)
 
-        element = {
-            "text": description,
-            "metadata": metadata,
-        }
+        # element = {
+        #     "text": description,
+        #     "metadata": {
+        #         **metadata,
+        #         "page_numbers": [item["page"]] if item["page"] is not None else [],
+        #     },
+        # }
+        parts = split_table_rows(item["dataframe"])
+        for n, body in enumerate(parts, start=1):
+            if len(parts) > 1:
+                body = f"{body}"
+
+            chunks.append(
+                {
+                    "text": get_table_description(item, body=body),
+                    "metadata": {
+                        **metadata,
+                        "page_numbers": item["pages"],
+                    },
+                }
+            )
 
         # print("element", element)
-        chunks.append(element)
+        # chunks.append(element)
 
     return chunks
 
@@ -140,9 +175,10 @@ def chunk_text(doc):
                             for item in chunk.meta.doc_items
                             for prov in item.prov
                         }
-                    )
-                    or None,
+                    ),
                     "title": (chunk.meta.headings[0] if chunk.meta.headings else None),
+                    "content_type": "text",
+                    "caption": None,
                 },
             }
         )
@@ -158,7 +194,7 @@ def chunk_images(doc, metadata):
     image_dir = Path("data/images")
     image_dir.mkdir(parents=True, exist_ok=True)
 
-    for index, item in enumerate(images[2:3], start=2):
+    for index, item in enumerate(images[-1:], start=len(images) - 1):
         print("image_index", index)
 
         pil_image = item["pil_image"]
@@ -178,101 +214,35 @@ def chunk_images(doc, metadata):
             "text": description,
             "metadata": {
                 "content_type": "image",
-                "page": item["page"],
+                "page_numbers": item["page"],
                 "caption": item["caption"],
                 "filename": metadata["filename"],
-                "image_path": str(image_path),
+                "title": None,
             },
         }
 
-        # print("image_element", element)
         chunks.append(element)
 
     return chunks
 
 
-def get_table_description(document_context, table_content):
-
-    prompt = f"""
-        Given the following table and its context from the original document,
-        provide a detailed description of the table. Then, include the table
-        in markdown format.
-
-        Original Document Context:
-        {document_context}
-
-        Table Content:
-        {table_content}
-
-        Please provide:
-        1. A comprehensive description of the table.
-        2. The table in markdown format.
-        """
-
-    response = llm.invoke(
-        [
-            SystemMessage(
-                content="You are a helpful assistant that describes tables "
-                "and formats them in markdown."
-            ),
-            HumanMessage(content=prompt),
-        ]
-    )
-
-    return response.content
-
-
-def get_table_description1(item: dict, document_context: str = "") -> str:
-    df = item["dataframe"]
-    rows, cols = df.shape
-
-    title = f"Table {item['table_number']}"
-    if item.get("caption"):
-        title += f": {item['caption']}"
-
-    summary = [title]
-
-    if item.get("heading_path"):
-        summary.append(f"Section: {' > '.join(item['heading_path'])}")
-    if item.get("page") is not None:
-        summary.append(f"Page: {item['page']}")
-
-    summary.append(f"Size: {rows} rows x {cols} columns")
-
-    if cols:
-        summary.append(f"Columns: {', '.join(str(c) for c in df.columns)}")
-
-    if not df.empty:
-        # first column usually holds the row labels
-        labels = [str(v).strip() for v in df.iloc[:, 0] if str(v).strip()]
-        if labels:
-            more = f" (+{len(labels) - 10} more)" if len(labels) > 10 else ""
-            summary.append(f"{df.columns[0]} values: {', '.join(labels[:10])}{more}")
-
-    sections = ["\n".join(summary)]
-
-    if document_context:
-        sections.append(f"Context:\n{document_context.strip()}")
-
-    sections.append("The table is empty." if df.empty else df.to_markdown(index=False))
-
-    return "\n\n".join(sections)
-
-
-def get_table_description2(item: dict, document_context: str = "") -> str:
+def get_table_description(
+    item: dict, document_context: str = "", body: str | None = None
+) -> str:
     df = item["dataframe"]
 
-    title = f"Table {item['table_number']}"
-    if item.get("caption"):
-        title += f": {item['caption']}"
+    header = []
 
-    header = [title]
+    if item.get("caption"):
+        header.append(f"Caption: {item['caption']}")
+
     if item.get("heading_path"):
         header.append(f"Section: {' > '.join(item['heading_path'])}")
-    if item.get("page") is not None:
-        header.append(f"Page: {item['page']}")
 
-    sections = ["\n".join(header), table_to_text(df) or "The table is empty."]
+    sections = [
+        "\n".join(header),
+        body if body is not None else (table_to_text(df) or "The table is empty."),
+    ]
 
     if document_context:
         sections.append(f"Context:\n{document_context.strip()}")
@@ -292,13 +262,33 @@ def table_to_text(df) -> str:
         if not any(values):
             continue
         if not headerless:
-            lines.append("; ".join(f"{h}: {v}" for h, v in zip(headers, values) if v))
+            lines.append("| ".join(f"{h}: {v}" for h, v in zip(headers, values) if v))
         elif len(values) == 2:
             lines.append(f"{values[0]}: {values[1]}")
         else:
             lines.append(" | ".join(values))
 
     return "\n".join(lines)
+
+
+MAX_TABLE_CHARS = 1500  # ~375 tokens; stays under the reranker's max_length=512 with room for the query
+
+
+def split_table_rows(df, max_chars: int = MAX_TABLE_CHARS) -> list[str]:
+    lines = [l for l in table_to_text(df).split("\n") if l.strip()]
+    if not lines:
+        return []
+
+    groups, current, size = [], [], 0
+    for line in lines:
+        if current and size + len(line) + 1 > max_chars:
+            groups.append("\n".join(current))
+            current, size = [], 0
+        current.append(line)
+        size += len(line) + 1
+    if current:
+        groups.append("\n".join(current))
+    return groups
 
 
 def get_image_description(pill_image, item):
@@ -401,42 +391,29 @@ def get_image_description(pill_image, item):
     return response.content
 
 
-# class LanceStore:
-#     def __init__(self, table, embeddings):
-#         self.table = table
-#         self.embeddings = embeddings
-
-#     def similarity_search(
-#         self, query: str, k: int = 4, fetch_k: int = 20
-#     ) -> list[Document]:
-#          print("ranker", self.reranker, rows)
-#         qvec = self.embeddings.embed_query(query)
-#         limit = max(fetch_k, k) if self.reranker else k
-#         rows = self.table.search(qvec).distance_type("cosine").limit(limit).to_list()
-
-#         print("ranker", self.reranker, rows)
-
-#         if self.reranker and rows:
-#             ranked = self.reranker.rank(query, [r["text"] for r in rows], top_k=k)
-#             rows = [rows[hit["corpus_id"]] for hit in ranked]
-#         return [
-#             Document(page_content=r["text"], metadata=r.get("metadata") or {})
-#             for r in rows
-#         ]
-
-
 class LanceStore:
-    def __init__(self, table, embeddings):
+    def __init__(self, table, embeddings, reranker=None):
         self.table = table
         self.embeddings = embeddings
+        self.reranker = reranker  # load once, reuse across stores
 
-    def similarity_search(self, query: str, k: int = 4) -> list[Document]:
+    def similarity_search(
+        self, query: str, k: int = 4, fetch_k: int = 20
+    ) -> list[Document]:
         qvec = self.embeddings.embed_query(query)
-        rows = self.table.search(qvec).distance_type("cosine").limit(k).to_list()
-        # for r in rows:
-        #     print(f"Distance: {r['_distance']:.4f}")
+        n = fetch_k if self.reranker else k
+        rows = self.table.search(qvec).distance_type("cosine").limit(n).to_list()
+        if not rows:
+            return []
+
+        if self.reranker:
+            scores = self.reranker.predict([(query, r["text"]) for r in rows])
+            rows = [
+                r
+                for _, r in sorted(zip(scores, rows), key=lambda x: x[0], reverse=True)
+            ]
+
         return [
             Document(page_content=r["text"], metadata=r.get("metadata") or {})
-            for r in rows
-            # if r["_distance"] <= 0.70  # similarity threshold to be 30%
+            for r in rows[:k]
         ]
