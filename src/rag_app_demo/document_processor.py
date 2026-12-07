@@ -23,7 +23,7 @@ class DocumentProcessor:
         pipeline_options.do_table_structure = True
         pipeline_options.generate_picture_images = True  # Enable image extraction
         pipeline_options.generate_page_images = True
-        pipeline_options.images_scale = 1.0  # Higher resolution for better quality
+        pipeline_options.images_scale = 1.0
 
         # Initialize converter with PDF options
         self.converter = DocumentConverter(

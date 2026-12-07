@@ -1,3 +1,5 @@
+import hmac
+import os
 import uuid
 
 import pandas as pd
@@ -456,8 +458,32 @@ def render_chat():
         )
 
 
+def require_login():
+    """Show a centered login box until the password is correct."""
+    pw = os.getenv("APP_PASSWORD")
+    if not pw or st.session_state.get("authenticated"):
+        return
+
+    st.write("")  # small top spacer
+    st.write("")
+    _, col, _ = st.columns([1, 1, 1])
+    with col:
+        st.markdown("### 🔒 Sign in")
+        with st.form("login_form"):
+            entered = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Log in", use_container_width=True)
+        if submitted:
+            if hmac.compare_digest(entered.encode(), pw.encode()):
+                st.session_state.authenticated = True
+                st.rerun()  # redraw without the login box
+            else:
+                st.error("Wrong password")
+    st.stop()  # nothing below renders until logged in
+
+
 def main():
     """Main application function."""
+    require_login()
     initialize_session_state()
     render_sidebar()
 
