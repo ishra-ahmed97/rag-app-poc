@@ -1,6 +1,7 @@
 import hmac
 import os
 import uuid
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -8,8 +9,8 @@ from agent import create_documentation_agent
 from document_processor import DocumentProcessor
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage
-from streamlit_extras.bottom_container import bottom
 from structure_visualizer import DocumentStructureVisualizer
+from table_validator import RULES_TABLE, validate_document, validate_indexed
 from tools import create_search_tool
 from utils.timer import timed
 from vector_store import VectorStoreManager
@@ -67,11 +68,11 @@ def initialize_session_state():
         st.session_state.thread_id = str(uuid.uuid4())
 
 
-def process_and_index(uploaded_files, process_images: bool = False):
-    """Process uploaded documents and create vector store."""
+def process_and_index(
+    uploaded_files, process_images: bool = False, validate: bool = False
+):
     try:
-        # Step 1: Process documents with Docling
-        with st.spinner("📄 Processing document with Docling..."):
+        with st.spinner("📄 Processing document..."):
             processor = get_processor()
             documents, docling_docs, pdf_bytes = processor.process_uploaded_files(
                 uploaded_files
@@ -85,32 +86,56 @@ def process_and_index(uploaded_files, process_images: bool = False):
             )
             return
 
+        vs_manager = get_vs_manager()
+        if validate:
+            if RULES_TABLE in vs_manager.list_tables():
+                with st.spinner("⚖️ Validating data..."):
+                    rules_store = vs_manager.load_vectorstore(RULES_TABLE)
+                    report = validate_document(
+                        docling_docs[0]["doc"], pdf_bytes, rules_store
+                    )
+
+                if any(r["violations"] for r in report):
+                    st.session_state.pending = {
+                        "report": report,
+                        "docling_docs": docling_docs,
+                        "pdf_bytes": pdf_bytes,
+                        "process_images": process_images,
+                    }
+                    st.rerun()
+            else:
+                st.warning("No rules table found, skipping validation.")
+
+        index_documents(docling_docs, pdf_bytes, process_images)
+
+    except Exception as e:  # noqa: BLE001
+        st.error(f"❌ Error: {e!s}")
+        st.session_state.processing_status = "error"
+
+
+def index_documents(docling_docs, pdf_bytes, process_images):
+    try:
         with timed("chunk -> vector store (total)"):
-            # Step 2: Chunk and create vector store
             with st.spinner("✂️ Chunking documents..."):
                 vs_manager = get_vs_manager()
                 chunks, filename = vs_manager.chunk_documents(
-                    docling_docs,
-                    st.session_state.pdf_bytes,
-                    process_images,
+                    docling_docs, pdf_bytes, process_images
                 )
 
             with st.spinner("🔢 Creating vector store..."):
                 vectorstore = vs_manager.create_vectorstore(chunks, filename)
                 st.session_state.vectorstore = vectorstore
 
-        # Step 3: Create agent
         with st.spinner("🤖 Creating agent..."):
             search_tool = create_search_tool(vectorstore)
-            agent = create_documentation_agent([search_tool])
-            st.session_state.agent = agent
+            st.session_state.agent = create_documentation_agent([search_tool])
 
         st.session_state.processing_status = "completed"
         st.session_state.active_table = filename
-        st.success("✅ Documents indexed! You can now chat with them below.")
+        notify("success", "✅ Documents indexed! You can now chat with them below.")
 
     except Exception as e:  # noqa: BLE001
-        st.error(f"❌ Error: {e!s}")
+        notify("error", f"❌ Error: {e!s}")
         st.session_state.processing_status = "error"
 
 
@@ -161,10 +186,10 @@ def render_sidebar():
         if uploaded_files:
             st.info("📊 File uploaded successfully")
 
-            # List uploaded files
-            with st.expander("📁 Uploaded Files"):
-                # for file in uploaded_files:
-                st.write(f"- {uploaded_files.name} ({uploaded_files.type})")
+            # # List uploaded files
+            # with st.expander("📁 Uploaded Files"):
+            #     # for file in uploaded_files:
+            #     st.write(f"- {uploaded_files.name} ({uploaded_files.type})")
 
             # Process button
             process_images = st.checkbox(
@@ -173,28 +198,64 @@ def render_sidebar():
                 help="Also extract and process images when indexing (slower).",
             )
 
-            # Process button
-            if st.button("🚀 Process & Index", use_container_width=True):
+            if st.button("🚀 Process with Validation", use_container_width=True):
+                st.session_state.pop("notice", None)
+                st.session_state.processing_status = "not_started"
                 st.session_state.uploaded_files = [uploaded_files]
-                process_and_index([uploaded_files], process_images=process_images)
+                st.session_state.process_request = (
+                    [uploaded_files],
+                    process_images,
+                    True,
+                )
+                st.rerun()
+
+            if st.button("🚀 Process without validation", use_container_width=True):
+                st.session_state.pop("notice", None)
+                st.session_state.processing_status = "not_started"
+                st.session_state.uploaded_files = [uploaded_files]
+                st.session_state.process_request = (
+                    [uploaded_files],
+                    process_images,
+                    False,
+                )
+                st.rerun()
+        slot = st.container()  # live steps appear here
+
+        # job = st.session_state.pop("index_job", None)
+        # if job:
+        #     index_documents(
+        #         job["docling_docs"], job["pdf_bytes"], job["process_images"]
+        #     )
+
+        req = st.session_state.pop("process_request", None)
+        with slot:
+            if req:
+                process_and_index(*req)  # spinners and errors draw here
+            notice = st.session_state.get("notice")
+            if notice:
+                getattr(st, notice[0])(notice[1])
 
         # Indexed documents
         st.divider()
         st.subheader("📁 Indexed Documents")
 
-        tables = get_vs_manager().list_tables()
+        tables = [t for t in get_vs_manager().list_tables() if t != RULES_TABLE]
         if not tables:
             st.caption("No indexed documents yet.")
         for name in tables:
             is_active = name == st.session_state.active_table
-            if st.button(
+            c_icon, c_name = st.columns([2, 8])
+            if c_name.button(
                 f"{'✅ ' if is_active else '📄 '}{name}",
                 key=f"load_{name}",
                 type="primary" if is_active else "secondary",
-                use_container_width=True,
+                width="stretch",
             ):
                 load_existing_table(name)
+            if c_icon.button("🔁", key=f"revalidate_{name}", help="Re-run validation"):
+                revalidate(name)
                 st.rerun()
+
         # Status indicator
         st.divider()
         st.subheader("📊 Status")
@@ -205,6 +266,8 @@ def render_sidebar():
             st.success("✅ Ready to chat!")
         elif st.session_state.processing_status == "error":
             st.error("❌ Error occurred")
+
+        return slot
 
 
 def render_structure_viz():
@@ -340,13 +403,12 @@ def render_chat():
         st.markdown(
             """
         ### How to use:
-        1. Upload your documents in the sidebar (PDF, DOCX, PPTX, or HTML)
-        2. Click "Process & Index" and wait for processing
+        1. Upload your documents in the sidebar (PDF, DOCX)
+        2. Click "Process" and wait for processing
         3. Start asking questions about your documents!
 
         ### What you can do:
         - Ask questions about document content
-        - Compare information across multiple documents
         - Extract specific data or insights
         - Summarize document sections
         """
@@ -364,7 +426,7 @@ def render_chat():
                 st.markdown(message["content"])
 
     # Chat input in bottom container (attempt to fix positioning in tabs)
-    with bottom():
+    with st.bottom:
         prompt = st.chat_input("Ask a question about your documents...")
 
     if prompt:
@@ -481,20 +543,205 @@ def require_login():
     st.stop()  # nothing below renders until logged in
 
 
+def _decide(choice: str):
+    st.session_state.decision = choice
+
+
+def render_validation_gate():
+    panel = st.empty()  # created on every run, so it replaces the old panel at once
+
+    decision = st.session_state.pop("decision", None)
+    pending = st.session_state.get("pending")
+    if not pending:
+        return
+
+    if decision == "close":
+        st.session_state.pending = None
+        return
+    if decision == "continue":
+        st.session_state.pending = None
+        st.session_state.index_job = pending
+        return
+    if decision == "abort":
+        st.session_state.pending = None
+        st.session_state.docling_docs = []
+        st.session_state.pdf_bytes = []
+        notify("info", "Indexing aborted. Nothing was saved.")
+        return
+
+    with panel.container():
+        broken = [r for r in pending["report"] if r["violations"]]
+        st.warning(f"⚠️ {len(broken)} table(s) break rules.")
+
+        for r in broken:
+            label = f"Table {r['table_number']} (pages {r['pages']})"
+            if r["heading"]:
+                label += f" — {r['heading']}"
+            with st.expander(label, expanded=True):
+                for v in r["violations"]:
+                    st.markdown(f"**Broken rule:** {v['rule']}")
+                    st.markdown(f"**Evidence:** `{v['evidence']}`")
+                    st.markdown(f"**Why:** {v['explanation']}")
+                    st.divider()
+
+        if pending.get("review"):
+            csv_name = Path(pending["filename"]).stem + ".csv"
+        else:
+            csv_name = Path(pending["docling_docs"][0]["filename"]).stem + ".csv"
+
+        if pending.get("review"):
+            c1, c2 = st.columns(2)
+            c1.download_button(
+                "⬇️ Export CSV",
+                data=report_to_csv(pending["report"]),
+                file_name=Path(pending["filename"]).stem + ".csv",
+                mime="text/csv",
+                width="stretch",
+            )
+            c2.button("✖ Close", on_click=_decide, args=("close",), width="stretch")
+
+        else:
+            c1, c2, c3 = st.columns(3)
+            c1.button(
+                "✅ Continue indexing",
+                on_click=_decide,
+                args=("continue",),
+                width="stretch",
+            )
+            c2.download_button(
+                "⬇️ Export CSV",
+                data=report_to_csv(pending["report"]),
+                file_name=csv_name,
+                mime="text/csv",
+                width="stretch",
+            )
+            c3.button("🛑 Abort", on_click=_decide, args=("abort",), width="stretch")
+
+
+def report_to_csv(report) -> bytes:
+    rows = [
+        {
+            "table": r["table_number"],
+            "pages": ", ".join(str(p) for p in r["pages"]),
+            "section": r["heading"],
+            "broken_rule": v["rule"],
+            "evidence": v["evidence"],
+            "explanation": v["explanation"],
+        }
+        for r in report
+        for v in r["violations"]
+    ]
+    return pd.DataFrame(rows).to_csv(index=False).encode("utf-8-sig")
+
+
+def run_index_job(slot):
+    job = st.session_state.pop("index_job", None)
+    if not job:
+        return
+    with slot:
+        index_documents(job["docling_docs"], job["pdf_bytes"], job["process_images"])
+    st.rerun()
+
+
+def revalidate(table_name: str):
+    st.session_state.pop("notice", None)
+    vs = get_vs_manager()
+
+    def done(kind, text):
+        notify(kind, text)
+        st.rerun()
+
+    if RULES_TABLE not in vs.list_tables():
+        done("error", "❌ Rules table not found.")
+    chunks = vs.get_table_chunks(table_name)
+    if not chunks:
+        done(
+            "info",
+            "No table data found in this index. Re-upload the file to validate it.",
+        )
+
+    with st.spinner("⚖️ Validating data..."):
+        report = validate_indexed(chunks, vs.load_vectorstore(RULES_TABLE))
+
+    if any(r["violations"] for r in report):
+        st.session_state.pending = {
+            "report": report,
+            "review": True,
+            "filename": table_name,
+        }
+        st.rerun()
+    done("success", "⚖️ No rule violations found.")
+
+
+def render_rules_editor():
+    st.title("📋 Validation Rules")
+    vs = get_vs_manager()
+    if RULES_TABLE not in vs.list_tables():
+        st.info("Rules table not found. Index your rules document first.")
+        return
+
+    # done = st.session_state.pop("rules_saved", None)
+    # if done:
+    #     st.success(f"✅ Saved {done} rule group(s). New validations use them.")
+
+    ver = st.session_state.get("rules_ver", 0)  # new widget keys after each save
+    rules = vs.get_rules(RULES_TABLE)
+
+    with st.form(f"rules_form_{ver}"):
+        edited = []
+        for i, text in enumerate(rules):
+            edited.append(
+                st.text_area(
+                    f"Rule group {i + 1}",
+                    text,
+                    height=260,
+                    key=f"rule_{ver}_{i}",
+                    label_visibility="collapsed",
+                )
+            )
+        saved = st.form_submit_button("💾 Save rules", width="stretch")
+
+    status = st.empty()
+
+    if saved:
+        try:
+            with status, st.spinner("💾 Saving rules and updating embeddings..."):
+                n = vs.save_rules(RULES_TABLE, edited)
+            st.session_state.rules_ver = ver + 1
+            st.session_state.rules_saved = n
+            st.rerun()
+        except Exception as e:  # noqa: BLE001
+            st.error(f"❌ Could not save rules: {e!s}")
+
+
 def main():
     """Main application function."""
     require_login()
+    render_validation_gate()
     initialize_session_state()
-    render_sidebar()
+    slot = render_sidebar()
+
+    if st.session_state.get("pending"):
+        return  # hide Chat and Document Structure while the user decides
 
     # Create tabs for different views
-    tab1, tab2 = st.tabs(["💬 Chat", "📊 Document Structure"])
+    tab1, tab2, tab3 = st.tabs(["💬 Chat", "📊 Document Structure", "Rules Editor"])
 
     with tab1:
         render_chat()
 
     with tab2:
         render_structure_viz()
+
+    with tab3:
+        render_rules_editor()
+
+    run_index_job(slot)
+
+
+def notify(kind: str, text: str):
+    """Queue a message for the sidebar status area."""
+    st.session_state.notice = (kind, text)
 
 
 if __name__ == "__main__":

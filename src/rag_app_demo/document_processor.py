@@ -19,7 +19,7 @@ class DocumentProcessor:
         """Initialize the Docling DocumentConverter."""
         # Configure pipeline options for PDF processing
         pipeline_options = PdfPipelineOptions()
-        pipeline_options.do_ocr = False
+        pipeline_options.do_ocr = True
         pipeline_options.do_table_structure = True
         pipeline_options.generate_picture_images = True  # Enable image extraction
         pipeline_options.generate_page_images = True

@@ -5,6 +5,7 @@ Vector store management for document storage and retrieval.
 import base64
 import io
 import os
+import threading
 from pathlib import Path
 
 import lancedb
@@ -23,8 +24,7 @@ api_key = os.getenv("OPENAI_API_KEY")
 EMBEDDING_MODEL = "text-embedding-3-small"
 EMBEDDING_DIMENSION = 1536
 db = lancedb.connect("data/lancedb")
-
-# top of file, after db = lancedb.connect(...)
+_rules_lock = threading.Lock()
 _reranker = None
 
 
@@ -102,9 +102,44 @@ class VectorStoreManager:
         """Return the names of all indexed documents (one table per file)."""
         return sorted(db.table_names())
 
+    def get_table_chunks(self, table_name: str) -> list[dict]:
+        rows = db.open_table(table_name).to_arrow().to_pylist()
+        return [
+            r for r in rows if (r.get("metadata") or {}).get("content_type") == "table"
+        ]
+
     def load_vectorstore(self, table_name: str):
         """Open an existing table without re-processing the file."""
         return LanceStore(db.open_table(table_name), self.embeddings, self.reranker)
+
+    def get_rules(self, table_name: str) -> list[str]:
+        rows = db.open_table(table_name).to_arrow().to_pylist()
+        return [r["text"] for r in rows]
+
+    def save_rules(self, table_name: str, texts: list[str]) -> int:
+        texts = [t.strip() for t in texts if t.strip()]
+        if not texts:
+            raise ValueError("Keep at least one rule group.")
+
+        with _rules_lock:
+            old = db.open_table(table_name).to_arrow().to_pylist()
+            template = (old[0].get("metadata") or {}) if old else {}
+            meta_by_text = {r["text"]: r.get("metadata") or template for r in old}
+
+            vectors = self.embeddings.embed_documents(
+                texts
+            )  # before touching the table
+            rows = [
+                {
+                    "text": t,
+                    "vector": v,
+                    "metadata": meta_by_text.get(t)
+                    or {**template, "title": t.splitlines()[0]},
+                }
+                for t, v in zip(texts, vectors)
+            ]
+            db.create_table(table_name, data=rows, mode="overwrite")
+        return len(rows)
 
 
 # Initialize the Ollama Llama model
@@ -121,15 +156,6 @@ def chunk_tables(doc, metadata, pdf_bytes):
     for index, item in enumerate(tables, start=1):
         print("table_index", index)
 
-        # description = get_table_description(item)
-
-        # element = {
-        #     "text": description,
-        #     "metadata": {
-        #         **metadata,
-        #         "page_numbers": [item["page"]] if item["page"] is not None else [],
-        #     },
-        # }
         parts = split_table_rows(item["dataframe"])
         for n, body in enumerate(parts, start=1):
             if len(parts) > 1:
@@ -147,9 +173,6 @@ def chunk_tables(doc, metadata, pdf_bytes):
                     },
                 }
             )
-
-        # print("element", element)
-        # chunks.append(element)
 
     return chunks
 
@@ -220,7 +243,7 @@ def chunk_images(doc, metadata):
             "text": description,
             "metadata": {
                 "content_type": "image",
-                "page_numbers": item["page"],
+                "page_numbers": [item["page"]] if item["page"] is not None else [],
                 "caption": item["caption"],
                 "filename": metadata["filename"],
                 "title": None,
@@ -306,7 +329,7 @@ def get_image_description(pill_image, item):
 
     summary = []
     if item.get("heading_path"):
-        summary.append(f"Section: {' > '.join(item['heading_path'])}")
+        summary.append(f"Section: {' - '.join(item['heading_path'])}")
 
     prompt = f"""
     The input provided is an IMAGE. Analyze its visual content and
@@ -394,7 +417,19 @@ def get_image_description(pill_image, item):
         ]
     )
 
-    return response.content
+    return message_text(response)
+
+
+def message_text(response) -> str:
+    content = response.content
+    if isinstance(content, str):
+        return content
+    # list of blocks, e.g. [{"type": "text", "text": "..."}]
+    return "".join(
+        block.get("text", "")
+        for block in content
+        if isinstance(block, dict) and block.get("type") in ("text", "output_text")
+    )
 
 
 class LanceStore:

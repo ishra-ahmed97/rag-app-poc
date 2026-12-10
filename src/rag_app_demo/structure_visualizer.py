@@ -95,24 +95,16 @@ class DocumentStructureVisualizer:
                 headings = headings_map.get(table.self_ref, [])
 
                 df = None
-                if pdf_bytes:
-                    try:
-                        df = plumber_df(
-                            pdf_bytes, table
-                        )  # header already set from row 0
-                    except Exception as e:  # noqa: BLE001
-                        print(f"pdfplumber failed for table {i}: {e}")
+                df = table.export_to_dataframe(doc=self.doc)
 
-                if df is None:
-                    # Export table to DataFrame
-                    df = table.export_to_dataframe(doc=self.doc)
-                    df = fill_merged_groups(table, df)
-                    if first_row_is_shaded(table, self.doc):
-                        df = promote_header(df)
+                print("dftable", df)
+                df = fill_merged_groups(table, df)
+                # if first_row_is_shaded(table, self.doc):
+                #     df = promote_header(df)
 
-                    if df.columns.duplicated().any():
-                        print(f"Skipping table {i}: Duplicate column names")
-                        continue
+                if df.columns.duplicated().any():
+                    print(f"Skipping table {i}: Duplicate column names")
+                    continue
 
                 # Get provenance
                 prov = getattr(table, "prov", [])

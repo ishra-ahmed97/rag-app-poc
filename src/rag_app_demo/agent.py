@@ -126,7 +126,7 @@ Core rule: Answer the question, not the document.
 """
 
 
-def create_documentation_agent(tools: list[BaseTool], model_name: str = "qwen2.5:7b"):
+def create_documentation_agent(tools: list[BaseTool]):
     """
     Create a document intelligence assistant using
     LangGraph and Ollama.
@@ -157,23 +157,6 @@ def create_documentation_agent(tools: list[BaseTool], model_name: str = "qwen2.5
     )
 
     return agent
-
-
-def make_retrieval_hook(search_tool):
-    def hook(state):
-        messages = state["messages"]
-        last = messages[-1]
-        if not isinstance(last, HumanMessage):
-            return {}  # mid-turn (after a tool call): leave untouched
-
-        context = search_tool.invoke({"query": last.content})
-        augmented = HumanMessage(
-            content=f"Document excerpts:\n{context}\n\nQuestion: {last.content}"
-        )
-        # llm_input_messages affects only this model call, not saved history
-        return {"llm_input_messages": [*messages[:-1], augmented]}
-
-    return hook
 
 
 def force_search(state):

@@ -2,7 +2,7 @@ import lancedb
 
 db = lancedb.connect("data/lancedb")
 
-table_name = "BN-81_Operations_2"
+table_name = "Doc4"
 
 # Open the table created by LanceDB.from_documents()
 table = db.open_table(f"{table_name}.pdf")
