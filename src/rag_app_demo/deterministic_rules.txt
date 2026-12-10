@@ -1,0 +1,9 @@
+- String type, size, MD top and MD base are filled
+- Hole size is filled for drilled casings and liners (not tiebacks or tubing)
+- MD top is 0 or more and less than MD base
+- String size is smaller than its hole size
+- Each deeper casing or liner is smaller than the one before it
+- Each deeper casing or liner has a greater MD base than the one before it
+- TOC is between MD top and MD base
+- A liner's top is above the previous string's base, so they overlap
+- A tieback's base meets its liner's top

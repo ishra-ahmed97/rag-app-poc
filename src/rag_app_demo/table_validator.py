@@ -1,13 +1,31 @@
 import re
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 from structure_visualizer import DocumentStructureVisualizer
 from vector_store import get_table_description
 
-RULES_TABLE = "validation_rules.pdf"
 MAX_TABLE_CHARS = 12000
+RULES_PATH = "deterministic_rules.txt"
+
+
+def load_rules(path: str = RULES_PATH) -> list[dict]:
+    raw = Path(path).read_text(encoding="utf-8").strip()
+
+    # rules separated by blank lines; otherwise one rule per line
+    chunks = (
+        [c.strip() for c in raw.split("\n\n")] if "\n\n" in raw else raw.splitlines()
+    )
+
+    rules = []
+    for chunk in chunks:
+        text = " ".join(chunk.split())  # collapse line breaks inside a rule
+        text = text.lstrip("-*•0123456789.) ").strip()  # drop bullets / numbering
+        if text:
+            rules.append({"id": f"R-{len(rules) + 1:02d}", "text": text})
+    return rules
 
 
 class Violation(BaseModel):
@@ -49,17 +67,13 @@ CANDIDATE RULES:
 """
 
 
-def check_table(item, rules_store, k: int = 5, text: str | None = None) -> dict:
+def check_table(item, text: str | None = None) -> dict:
     table_text = (text or get_table_description(item))[:MAX_TABLE_CHARS]
-    docs = rules_store.similarity_search(table_text[:2000], k=k)
-    labeled = {f"R{i}": d for i, d in enumerate(docs, 1)}
-    rules_block = "\n\n".join(f"[{lbl}] {d.page_content}" for lbl, d in labeled.items())
+    rules_block = load_rules()
 
     # print("prompt", PROMPT.format(table=table_text, rules=rules_block))
 
     result = _llm.invoke(PROMPT.format(table=table_text, rules=rules_block))
-
-    # print("result", result)
 
     violations = [
         {
@@ -68,7 +82,6 @@ def check_table(item, rules_store, k: int = 5, text: str | None = None) -> dict:
             "explanation": v.explanation,
         }
         for v in result.violations
-        if v.rule_label in labeled  # drop labels the model invented
     ]
     return {
         "table_number": item["table_number"],
@@ -78,11 +91,11 @@ def check_table(item, rules_store, k: int = 5, text: str | None = None) -> dict:
     }
 
 
-def validate_document(doc, pdf_bytes, rules_store) -> list[dict]:
+def validate_document(doc, pdf_bytes) -> list[dict]:
     tables = DocumentStructureVisualizer(doc, pdf_bytes).get_tables_info(pdf_bytes)
     tables = [t for t in tables if not t["dataframe"].empty]
     with ThreadPoolExecutor(max_workers=4) as ex:
-        return list(ex.map(lambda t: check_table(t, rules_store), tables))
+        return list(ex.map(lambda t: check_table(t), tables))
 
 
 def _part_no(t: str) -> int:
@@ -90,7 +103,7 @@ def _part_no(t: str) -> int:
     return int(m.group(1)) if m else 0
 
 
-def validate_indexed(table_chunks, rules_store) -> list[dict]:
+def validate_indexed(table_chunks) -> list[dict]:
     """Re-validate tables from stored chunks, joining the parts of split tables."""
     groups: dict = {}
     for c in table_chunks:
@@ -107,6 +120,4 @@ def validate_indexed(table_chunks, rules_store) -> list[dict]:
         )
 
     with ThreadPoolExecutor(max_workers=4) as ex:
-        return list(
-            ex.map(lambda it: check_table(it[0], rules_store, text=it[1]), items)
-        )
+        return list(ex.map(lambda it: check_table(it[0], text=it[1]), items))

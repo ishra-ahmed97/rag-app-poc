@@ -97,7 +97,7 @@ class DocumentStructureVisualizer:
                 df = None
                 df = table.export_to_dataframe(doc=self.doc)
 
-                print("dftable", df)
+                # print("dftable", df)
                 df = fill_merged_groups(table, df)
                 # if first_row_is_shaded(table, self.doc):
                 #     df = promote_header(df)

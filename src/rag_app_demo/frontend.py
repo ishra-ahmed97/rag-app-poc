@@ -10,8 +10,9 @@ from document_processor import DocumentProcessor
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage
 from structure_visualizer import DocumentStructureVisualizer
-from table_validator import RULES_TABLE, validate_document, validate_indexed
+from table_validator import RULES_PATH, validate_document, validate_indexed
 from tools import create_search_tool
+from utils.pdf_helper import linkify_pages, save_pdf
 from utils.timer import timed
 from vector_store import VectorStoreManager
 
@@ -77,6 +78,7 @@ def process_and_index(
             documents, docling_docs, pdf_bytes = processor.process_uploaded_files(
                 uploaded_files
             )
+            st.session_state.active_pdf = save_pdf(uploaded_files[0])
             st.session_state.docling_docs = docling_docs
             st.session_state.pdf_bytes = pdf_bytes
 
@@ -86,14 +88,11 @@ def process_and_index(
             )
             return
 
-        vs_manager = get_vs_manager()
+        # vs_manager = get_vs_manager()
         if validate:
-            if RULES_TABLE in vs_manager.list_tables():
+            if Path(RULES_PATH).exists():
                 with st.spinner("⚖️ Validating data..."):
-                    rules_store = vs_manager.load_vectorstore(RULES_TABLE)
-                    report = validate_document(
-                        docling_docs[0]["doc"], pdf_bytes, rules_store
-                    )
+                    report = validate_document(docling_docs[0]["doc"], pdf_bytes)
 
                 if any(r["violations"] for r in report):
                     st.session_state.pending = {
@@ -143,6 +142,7 @@ def load_existing_table(table_name: str):
     """Load an already-indexed table into the vector store and rebuild the agent."""
     try:
         with st.spinner(f"📂 Loading {table_name}..."):
+            st.session_state.active_pdf = None
             vs_manager = get_vs_manager()
             vectorstore = vs_manager.load_vectorstore(table_name)
             st.session_state.vectorstore = vectorstore
@@ -239,7 +239,7 @@ def render_sidebar():
         st.divider()
         st.subheader("📁 Indexed Documents")
 
-        tables = [t for t in get_vs_manager().list_tables() if t != RULES_TABLE]
+        tables = get_vs_manager().list_tables()
         if not tables:
             st.caption("No indexed documents yet.")
         for name in tables:
@@ -420,8 +420,15 @@ def render_chat():
         with st.chat_message(message["role"]):
             if message["role"] == "assistant":
                 st.empty()  # matches status_placeholder
-                with st.empty().container():  # matches message_placeholder.container()
-                    st.markdown(message["content"])
+                with st.empty().container():
+                    st.markdown(
+                        linkify_pages(
+                            message["content"],
+                            st.session_state.get("active_pdf")
+                            or st.session_state.active_table,
+                        ),
+                        unsafe_allow_html=True,
+                    )
             else:
                 st.markdown(message["content"])
 
@@ -503,6 +510,12 @@ def render_chat():
                 # Use st.write_stream for automatic token-by-token display
                 with message_placeholder.container():
                     full_response = st.write_stream(generate_response())
+
+                # replace the streamed text with the linked version
+                message_placeholder.markdown(
+                    linkify_pages(full_response, st.session_state.active_table),
+                    unsafe_allow_html=True,
+                )
 
             except Exception as e:  # noqa: BLE001
                 import traceback
@@ -651,7 +664,7 @@ def revalidate(table_name: str):
         notify(kind, text)
         st.rerun()
 
-    if RULES_TABLE not in vs.list_tables():
+    if not Path(RULES_PATH).exists():
         done("error", "❌ Rules table not found.")
     chunks = vs.get_table_chunks(table_name)
     if not chunks:
@@ -661,7 +674,7 @@ def revalidate(table_name: str):
         )
 
     with st.spinner("⚖️ Validating data..."):
-        report = validate_indexed(chunks, vs.load_vectorstore(RULES_TABLE))
+        report = validate_indexed(chunks)
 
     if any(r["violations"] for r in report):
         st.session_state.pending = {
@@ -676,7 +689,7 @@ def revalidate(table_name: str):
 def render_rules_editor():
     st.title("📋 Validation Rules")
     vs = get_vs_manager()
-    if RULES_TABLE not in vs.list_tables():
+    if not Path(RULES_PATH).exists():
         st.info("Rules table not found. Index your rules document first.")
         return
 
@@ -685,7 +698,7 @@ def render_rules_editor():
     #     st.success(f"✅ Saved {done} rule group(s). New validations use them.")
 
     ver = st.session_state.get("rules_ver", 0)  # new widget keys after each save
-    rules = vs.get_rules(RULES_TABLE)
+    rules = vs.get_rules(RULES_PATH)
 
     with st.form(f"rules_form_{ver}"):
         edited = []
@@ -706,7 +719,7 @@ def render_rules_editor():
     if saved:
         try:
             with status, st.spinner("💾 Saving rules and updating embeddings..."):
-                n = vs.save_rules(RULES_TABLE, edited)
+                n = vs.save_rules(RULES_PATH, edited)
             st.session_state.rules_ver = ver + 1
             st.session_state.rules_saved = n
             st.rerun()

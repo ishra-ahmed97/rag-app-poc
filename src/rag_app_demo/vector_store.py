@@ -26,6 +26,7 @@ EMBEDDING_DIMENSION = 1536
 db = lancedb.connect("data/lancedb")
 _rules_lock = threading.Lock()
 _reranker = None
+RULE_SEP = "\n\n---\n\n"  # separator between rules; a rule can contain blank lines
 
 
 def get_reranker():
@@ -112,34 +113,24 @@ class VectorStoreManager:
         """Open an existing table without re-processing the file."""
         return LanceStore(db.open_table(table_name), self.embeddings, self.reranker)
 
-    def get_rules(self, table_name: str) -> list[str]:
-        rows = db.open_table(table_name).to_arrow().to_pylist()
-        return [r["text"] for r in rows]
+    def get_rules(self, path) -> list[str]:
+        p = Path(path)
+        if not p.is_file():
+            return []
+        raw = p.read_text(encoding="utf-8")
+        return [t.strip() for t in raw.split(RULE_SEP) if t.strip()]
 
-    def save_rules(self, table_name: str, texts: list[str]) -> int:
-        texts = [t.strip() for t in texts if t.strip()]
+    def save_rules(self, path, texts: list[str] | None = None) -> int:
+        texts = [t.strip() for t in (texts or []) if t.strip()]
         if not texts:
             raise ValueError("Keep at least one rule group.")
 
         with _rules_lock:
-            old = db.open_table(table_name).to_arrow().to_pylist()
-            template = (old[0].get("metadata") or {}) if old else {}
-            meta_by_text = {r["text"]: r.get("metadata") or template for r in old}
-
-            vectors = self.embeddings.embed_documents(
-                texts
-            )  # before touching the table
-            rows = [
-                {
-                    "text": t,
-                    "vector": v,
-                    "metadata": meta_by_text.get(t)
-                    or {**template, "title": t.splitlines()[0]},
-                }
-                for t, v in zip(texts, vectors)
-            ]
-            db.create_table(table_name, data=rows, mode="overwrite")
-        return len(rows)
+            p = Path(path)
+            tmp = p.with_suffix(p.suffix + ".tmp")
+            tmp.write_text(RULE_SEP.join(texts) + "\n", encoding="utf-8")
+            tmp.replace(p)  # atomic swap, so a crash can't leave a half-written file
+        return len(texts)
 
 
 # Initialize the Ollama Llama model
